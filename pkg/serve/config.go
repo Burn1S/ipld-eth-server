@@ -22,6 +22,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/cerc-io/plugeth-statediff/indexer/database/sql/postgres"
@@ -150,6 +151,7 @@ func NewConfig() (*Config, error) {
 	viper.BindEnv("ethereum.forwardGetStorageAt", ETH_FORWARD_GET_STORAGE_AT)
 	viper.BindEnv("ethereum.proxyOnError", ETH_PROXY_ON_ERROR)
 	viper.BindEnv("ethereum.getLogsBlockLimit", ETH_GETLOGS_BLOCK_LIMIT)
+	viper.BindEnv("cache.ttl_blocks", CACHE_TTL_BLOCKS)
 	viper.BindEnv("log.file", "LOG_FILE")
 	viper.BindEnv("log.level", "LOG_LEVEL")
 
@@ -340,18 +342,50 @@ func (c *Config) loadCacheConfig() *CacheConfig {
 	}
 
 	cache := &CacheConfig{
-		Enabled: viper.GetBool(CACHE_ENABLED),
-		SizeMB:  sizeMB,
-		TTLBlocks: map[string]int{
-			"block_headers": 100,
-			"transactions":  50,
-			"balances":      10,
-			"storage":       10,
-			"code":          1000,
-			"logs":          20,
-		},
+		Enabled:   viper.GetBool(CACHE_ENABLED),
+		SizeMB:    sizeMB,
+		TTLBlocks: loadCacheTTLBlocks(),
 	}
 	return cache
+}
+
+// loadCacheTTLBlocks returns the per-type block TTLs, preferring values from
+// the CACHE_TTL_BLOCKS environment variable (a map of type -> TTL) and falling
+// back to defaults for any missing or unparsable entries.
+func loadCacheTTLBlocks() map[string]int {
+	defaults := map[string]int{
+		"block_headers": 100,
+		"transactions":  50,
+		"balances":      10,
+		"storage":       10,
+		"code":          1000,
+		"logs":          20,
+	}
+
+	ttlBlocks := make(map[string]int, len(defaults))
+	for k, v := range defaults {
+		ttlBlocks[k] = v
+	}
+
+	raw := viper.GetStringMapString(CACHE_TTL_BLOCKS)
+	if len(raw) == 0 {
+		return ttlBlocks
+	}
+
+	for dataType, value := range raw {
+		// Only override known data types; ignore unknown keys.
+		if _, ok := defaults[dataType]; !ok {
+			continue
+		}
+		ttl, err := strconv.Atoi(value)
+		if err != nil || ttl <= 0 {
+			// Invalid or non-positive value: keep the default for this type.
+			continue
+		}
+		ttlBlocks[dataType] = ttl
+	}
+
+	return ttlBlocks
 }
 
 func (c *Config) loadValidatorConfig() {
