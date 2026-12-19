@@ -17,6 +17,8 @@
 package prom
 
 import (
+	"time"
+
 	"github.com/jmoiron/sqlx"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -25,9 +27,10 @@ import (
 const (
 	namespace = "ipld_eth_server"
 
-	subsystemHTTP = "http"
-	subsystemWS   = "ws"
-	subsystemIPC  = "ipc"
+	subsystemHTTP  = "http"
+	subsystemWS    = "ws"
+	subsystemIPC   = "ipc"
+	subsystemCache = "cache"
 )
 
 var (
@@ -37,6 +40,12 @@ var (
 	httpDuration *prometheus.HistogramVec
 	wsCount      prometheus.Gauge
 	ipcCount     prometheus.Gauge
+
+	cacheHits      prometheus.Counter
+	cacheMisses    prometheus.Counter
+	cacheEvictions prometheus.Counter
+	cacheEntries   prometheus.Gauge
+	cacheDuration  prometheus.Histogram
 )
 
 // Init module initialization
@@ -70,11 +79,82 @@ func Init() {
 		Name:      "count",
 		Help:      "unix socket connection count",
 	})
+
+	cacheHits = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: namespace,
+		Subsystem: subsystemCache,
+		Name:      "hits_total",
+		Help:      "Total number of cache hits",
+	})
+
+	cacheMisses = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: namespace,
+		Subsystem: subsystemCache,
+		Name:      "misses_total",
+		Help:      "Total number of cache misses",
+	})
+
+	cacheEvictions = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: namespace,
+		Subsystem: subsystemCache,
+		Name:      "evictions_total",
+		Help:      "Total number of cache evictions",
+	})
+
+	cacheEntries = promauto.NewGauge(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Subsystem: subsystemCache,
+		Name:      "entries",
+		Help:      "Current number of cache entries",
+	})
+
+	cacheDuration = promauto.NewHistogram(prometheus.HistogramOpts{
+		Namespace: namespace,
+		Subsystem: subsystemCache,
+		Name:      "access_duration_seconds",
+		Help:      "Cache access duration in seconds",
+		Buckets:   prometheus.DefBuckets,
+	})
 }
 
 // RegisterDBCollector create metric colletor for given connection
 func RegisterDBCollector(name string, db *sqlx.DB) {
 	if metrics {
 		prometheus.Register(NewDBStatsCollector(name, db))
+	}
+}
+
+// RecordCacheHit increments the cache hits counter.
+func RecordCacheHit() {
+	if cacheHits != nil {
+		cacheHits.Inc()
+	}
+}
+
+// RecordCacheMiss increments the cache misses counter.
+func RecordCacheMiss() {
+	if cacheMisses != nil {
+		cacheMisses.Inc()
+	}
+}
+
+// RecordCacheEviction increments the cache evictions counter.
+func RecordCacheEviction() {
+	if cacheEvictions != nil {
+		cacheEvictions.Inc()
+	}
+}
+
+// UpdateCacheEntries sets the cache entries gauge to the given count.
+func UpdateCacheEntries(count int64) {
+	if cacheEntries != nil {
+		cacheEntries.Set(float64(count))
+	}
+}
+
+// ObserveCacheDuration records a cache access duration.
+func ObserveCacheDuration(duration time.Duration) {
+	if cacheDuration != nil {
+		cacheDuration.Observe(duration.Seconds())
 	}
 }

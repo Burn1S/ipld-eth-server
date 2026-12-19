@@ -30,6 +30,8 @@ import (
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/cerc-io/ipld-eth-server/v5/pkg/prom"
 )
 
 // Default TTLs (in blocks) for the various data types stored in the cache.
@@ -157,6 +159,9 @@ func (c *Cache) SetCurrentBlock(blockNumber uint64) {
 // its block TTL past the block at which it was written; expired entries are
 // removed and reported as a miss.
 func (c *Cache) Get(key string) (interface{}, bool, error) {
+	start := time.Now()
+	defer func() { prom.ObserveCacheDuration(time.Since(start)) }()
+
 	if key == "" {
 		return nil, false, errors.New("cache: empty key")
 	}
@@ -165,17 +170,20 @@ func (c *Cache) Get(key string) (interface{}, bool, error) {
 	item, ok := c.items[key]
 	if !ok {
 		c.misses++
+		prom.RecordCacheMiss()
 		c.mu.Unlock()
 		return nil, false, nil
 	}
 	if c.isExpiredLocked(item) {
 		c.removeItem(item, true)
 		c.misses++
+		prom.RecordCacheMiss()
 		c.mu.Unlock()
 		return nil, false, nil
 	}
 	c.lru.MoveToFront(item.listElem)
 	c.hits++
+	prom.RecordCacheHit()
 	value := item.value
 	c.mu.Unlock()
 	return value, true, nil
@@ -191,6 +199,9 @@ func (c *Cache) Get(key string) (interface{}, bool, error) {
 // moved to the front of the LRU list. A ttl <= 0 is treated as an error to
 // avoid storing immediately-expired entries.
 func (c *Cache) Set(key string, value interface{}, ttl int, blockNumber uint64) error {
+	start := time.Now()
+	defer func() { prom.ObserveCacheDuration(time.Since(start)) }()
+
 	if key == "" {
 		return errors.New("cache: empty key")
 	}
@@ -257,6 +268,8 @@ func (c *Cache) Clear() {
 func (c *Cache) Stats() CacheStats {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+
+	prom.UpdateCacheEntries(int64(len(c.items)))
 
 	return CacheStats{
 		Hits:      c.hits,
@@ -351,4 +364,5 @@ func (c *Cache) evictLRU() {
 	item := elem.Value.(*cacheItem)
 	c.removeItem(item, false)
 	c.evictions++
+	prom.RecordCacheEviction()
 }
