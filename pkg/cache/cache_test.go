@@ -467,9 +467,9 @@ func TestConcurrentGetSet(t *testing.T) {
 	defer c.Stop()
 
 	const (
-		readers  = 8
-		writers  = 8
-		ops      = 1000
+		readers = 8
+		writers = 8
+		ops     = 1000
 	)
 
 	var wg sync.WaitGroup
@@ -584,5 +584,3 @@ func TestTTLByType(t *testing.T) {
 		}
 	}
 }
-
-
