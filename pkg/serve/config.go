@@ -58,6 +58,10 @@ const (
 	ETH_PROXY_ON_ERROR         = "ETH_PROXY_ON_ERROR"
 	ETH_GETLOGS_BLOCK_LIMIT    = "ETH_GETLOGS_BLOCK_LIMIT"
 
+	CACHE_ENABLED    = "CACHE_ENABLED"
+	CACHE_SIZE_MB    = "CACHE_SIZE_MB"
+	CACHE_TTL_BLOCKS = "CACHE_TTL_BLOCKS"
+
 	VALIDATOR_ENABLED         = "VALIDATOR_ENABLED"
 	VALIDATOR_EVERY_NTH_BLOCK = "VALIDATOR_EVERY_NTH_BLOCK"
 
@@ -80,6 +84,13 @@ const (
 	DATABASE_MAX_OPEN_CONNECTIONS = "DATABASE_MAX_OPEN_CONNECTIONS"
 	DATABASE_MAX_CONN_LIFETIME    = "DATABASE_MAX_CONN_LIFETIME"
 )
+
+// CacheConfig holds configuration for the data cache.
+type CacheConfig struct {
+	Enabled   bool           `mapstructure:"enabled"`
+	SizeMB    int            `mapstructure:"size_mb"`
+	TTLBlocks map[string]int `mapstructure:"ttl_blocks"`
+}
 
 // Config struct
 type Config struct {
@@ -113,6 +124,7 @@ type Config struct {
 
 	// Cache configuration.
 	GroupCache *ethServerShared.GroupCacheConfig
+	Cache      *CacheConfig
 
 	StateValidationEnabled       bool
 	StateValidationEveryNthBlock uint64
@@ -262,6 +274,8 @@ func NewConfig() (*Config, error) {
 
 	c.loadGroupCacheConfig()
 
+	c.Cache = c.loadCacheConfig()
+
 	c.loadValidatorConfig()
 
 	return c, err
@@ -317,6 +331,22 @@ func (c *Config) loadGroupCacheConfig() {
 	gcc.StateDB.LogStatsIntervalInSecs = viper.GetInt("groupcache.statedb.logStatsIntervalInSecs")
 
 	c.GroupCache = &gcc
+}
+
+func (c *Config) loadCacheConfig() *CacheConfig {
+	cache := &CacheConfig{
+		Enabled: viper.GetBool(CACHE_ENABLED),
+		SizeMB:  viper.GetInt(CACHE_SIZE_MB),
+		TTLBlocks: map[string]int{
+			"block_headers": 100,
+			"transactions":  50,
+			"balances":      10,
+			"storage":       10,
+			"code":          1000,
+			"logs":          20,
+		},
+	}
+	return cache
 }
 
 func (c *Config) loadValidatorConfig() {
