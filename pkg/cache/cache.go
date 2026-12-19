@@ -49,12 +49,12 @@ const (
 
 // cacheItem is a single entry stored in the LRU list.
 type cacheItem struct {
-	key         string
-	value       interface{}
+	key   string
+	value interface{}
 	// blockNumber is the chain height at which the entry was written.
 	blockNumber uint64
 	// ttl is the entry's time-to-live measured in blocks.
-	ttl int
+	ttl      int
 	listElem *list.Element
 }
 
