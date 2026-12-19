@@ -15,15 +15,15 @@ func TestCacheContractKeyFormats(t *testing.T) {
 	// Keys used by the API/GraphQL layers, with their embedded block number
 	// (0 when the key is not block-number-scoped).
 	keys := map[string]uint64{
-		"block:number:100":                 100,
-		"block:hash:0xabc":                 0, // hash-scoped, no trailing number
-		"header:number:100":                100,
-		"header:hash:0xabc":                0,
-		"tx:0xdeadbeef":                    0,
-		"balance:0x1234:100":               100,
-		"storage:0x1234:0xslot:100":        100,
-		"code:0x1234:100":                  100,
-		"logs:0xabc":                       0,
+		"block:number:100":          100,
+		"block:hash:0xabc":          0, // hash-scoped, no trailing number
+		"header:number:100":         100,
+		"header:hash:0xabc":         0,
+		"tx:0xdeadbeef":             0,
+		"balance:0x1234:100":        100,
+		"storage:0x1234:0xslot:100": 100,
+		"code:0x1234:100":           100,
+		"logs:0xabc":                0,
 	}
 
 	for key := range keys {
