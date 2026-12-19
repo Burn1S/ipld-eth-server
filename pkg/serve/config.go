@@ -334,9 +334,14 @@ func (c *Config) loadGroupCacheConfig() {
 }
 
 func (c *Config) loadCacheConfig() *CacheConfig {
+	sizeMB := viper.GetInt(CACHE_SIZE_MB)
+	if sizeMB == 0 {
+		sizeMB = 256
+	}
+
 	cache := &CacheConfig{
 		Enabled: viper.GetBool(CACHE_ENABLED),
-		SizeMB:  viper.GetInt(CACHE_SIZE_MB),
+		SizeMB:  sizeMB,
 		TTLBlocks: map[string]int{
 			"block_headers": 100,
 			"transactions":  50,

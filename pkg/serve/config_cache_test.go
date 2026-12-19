@@ -19,8 +19,8 @@ func TestLoadCacheConfigDefaults(t *testing.T) {
 	require.NotNil(t, cfg)
 	// The cache is disabled by default.
 	assert.False(t, cfg.Enabled, "cache should be disabled by default")
-	// CACHE_SIZE_MB is unset, so viper returns its zero value (0).
-	assert.Equal(t, 0, cfg.SizeMB, "SizeMB should default to 0 when unset")
+	// CACHE_SIZE_MB is unset, so loadCacheConfig falls back to the default 256.
+	assert.Equal(t, 256, cfg.SizeMB, "SizeMB should default to 256 when unset")
 }
 
 // TestLoadCacheConfigDisabledByDefault verifies Enabled is false when
