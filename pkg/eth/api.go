@@ -124,9 +124,9 @@ func NewPublicEthAPI(b *Backend, client *rpc.Client, config APIConfig, cache *ca
 }
 
 /*
- 
+
 Headers and blocks
- 
+
 */
 
 // cacheEnabled reports whether the RPC-level cache is active.
