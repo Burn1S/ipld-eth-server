@@ -365,3 +365,224 @@ func TestParseTrailingBlockNumber(t *testing.T) {
 		}
 	}
 }
+
+// TestCacheWithMetrics verifies that Stats() accurately reflects hits, misses,
+// and evictions across a mix of operations.
+func TestCacheWithMetrics(t *testing.T) {
+	c := New(WithMaxSize(3))
+	defer c.Stop()
+
+	// Populate the cache.
+	for i := 1; i <= 3; i++ {
+		if err := c.Set(fmt.Sprintf("k:%d", i), i, 100, uint64(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Two hits.
+	c.Get("k:1")
+	c.Get("k:1")
+
+	// Two misses.
+	c.Get("missing:1")
+	c.Get("missing:2")
+
+	// Force one eviction by inserting a 4th entry (maxSize=3).
+	if err := c.Set("k:4", 4, 100, 4); err != nil {
+		t.Fatal(err)
+	}
+
+	s := c.Stats()
+	if s.Hits != 2 {
+		t.Fatalf("Hits=%d, want 2", s.Hits)
+	}
+	if s.Misses != 2 {
+		t.Fatalf("Misses=%d, want 2", s.Misses)
+	}
+	if s.Evictions != 1 {
+		t.Fatalf("Evictions=%d, want 1", s.Evictions)
+	}
+	if s.Size != 3 {
+		t.Fatalf("Size=%d, want 3", s.Size)
+	}
+}
+
+// TestInvalidateUpToEdgeCases verifies InvalidateUpTo with blockNumber=0 and
+// on an empty cache.
+func TestInvalidateUpToEdgeCases(t *testing.T) {
+	c := New()
+	defer c.Stop()
+
+	// Invalidation on an empty cache must be a no-op and return nil.
+	if err := c.InvalidateUpTo(0); err != nil {
+		t.Fatalf("InvalidateUpTo(0) on empty cache: %v", err)
+	}
+	if err := c.InvalidateUpTo(100); err != nil {
+		t.Fatalf("InvalidateUpTo(100) on empty cache: %v", err)
+	}
+
+	// Entries with embedded block number 0 are invalidated by InvalidateUpTo(0).
+	if err := c.Set("block:number:0", "zero", 100, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Set("block:number:10", "ten", 100, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.InvalidateUpTo(0); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, found, _ := c.Get("block:number:0"); found {
+		t.Fatal("block:number:0 should have been invalidated (0 <= 0)")
+	}
+	if _, found, _ := c.Get("block:number:10"); !found {
+		t.Fatal("block:number:10 should remain (10 > 0)")
+	}
+}
+
+// TestSetCurrentBlockMonotonicity verifies SetCurrentBlock never decreases the
+// current block number, even under out-of-order updates.
+func TestSetCurrentBlockMonotonicity(t *testing.T) {
+	c := New()
+	defer c.Stop()
+
+	sequence := []uint64{5, 3, 100, 42, 100, 7, 200, 1}
+	expected := uint64(0)
+	for _, n := range sequence {
+		c.SetCurrentBlock(n)
+		if n > expected {
+			expected = n
+		}
+		if got := c.CurrentBlock(); got != expected {
+			t.Fatalf("after SetCurrentBlock(%d), CurrentBlock()=%d, want %d", n, got, expected)
+		}
+	}
+}
+
+// TestConcurrentGetSet exercises simultaneous reads and writes from many
+// goroutines, ensuring the cache stays consistent under contention.
+func TestConcurrentGetSet(t *testing.T) {
+	c := New(WithMaxSize(2000))
+	defer c.Stop()
+
+	const (
+		readers  = 8
+		writers  = 8
+		ops      = 1000
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(readers + writers)
+
+	// Pre-populate a few keys.
+	for i := 0; i < 100; i++ {
+		_ = c.Set(fmt.Sprintf("k:%d", i), i, 1000, uint64(i))
+	}
+
+	for r := 0; r < readers; r++ {
+		go func(r int) {
+			defer wg.Done()
+			for i := 0; i < ops; i++ {
+				key := fmt.Sprintf("k:%d", (r*17+i)%100)
+				_, _, _ = c.Get(key)
+			}
+		}(r)
+	}
+	for w := 0; w < writers; w++ {
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < ops; i++ {
+				key := fmt.Sprintf("k:%d", 100+(w*31+i)%900)
+				_ = c.Set(key, i, 1000, uint64(i))
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	// Cache must remain internally consistent.
+	_ = c.Stats()
+	if c.Len() > 2000 {
+		t.Fatalf("Len()=%d exceeds maxSize 2000", c.Len())
+	}
+}
+
+// TestCacheKeyFormat verifies the "type:value" key convention used across the
+// API and GraphQL layers can be stored and retrieved consistently.
+func TestCacheKeyFormat(t *testing.T) {
+	c := New()
+	defer c.Stop()
+
+	keys := []string{
+		"block:number:12345",
+		"block:hash:0xabc",
+		"header:number:12345",
+		"header:hash:0xabc",
+		"tx:0xdeadbeef",
+		"balance:0x1234:100",
+		"storage:0x1234:0xslot:100",
+		"code:0x1234:100",
+		"logs:0xabc",
+	}
+
+	for i, key := range keys {
+		if err := c.Set(key, i, 100, uint64(i)); err != nil {
+			t.Fatalf("Set(%q): %v", key, err)
+		}
+	}
+
+	for i, key := range keys {
+		v, found, err := c.Get(key)
+		if err != nil {
+			t.Fatalf("Get(%q): %v", key, err)
+		}
+		if !found {
+			t.Fatalf("Get(%q): expected found", key)
+		}
+		if v != i {
+			t.Fatalf("Get(%q) = %v, want %d", key, v, i)
+		}
+	}
+}
+
+// TestTTLByType verifies that different data types can be cached with
+// different block-based TTLs, and each expires according to its own TTL.
+func TestTTLByType(t *testing.T) {
+	c := New()
+	defer c.Stop()
+
+	type entry struct {
+		key string
+		ttl int
+	}
+	entries := []entry{
+		{"block_headers:1", DefaultTTLBlockHeaders},
+		{"transactions:1", DefaultTTLTransactions},
+		{"balances:1", DefaultTTLBalances},
+		{"storage:1", DefaultTTLStorage},
+		{"code:1", DefaultTTLCode},
+		{"logs:1", DefaultTTLLogs},
+	}
+
+	for _, e := range entries {
+		if err := c.Set(e.key, e.key, e.ttl, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// An entry expires when currentBlock > blockNumber + ttl. With
+	// blockNumber=1, an entry with ttl=10 expires when currentBlock > 11.
+	for _, checkBlock := range []uint64{2, 11, 12} {
+		c.SetCurrentBlock(checkBlock)
+		for _, e := range entries {
+			expired := checkBlock > 1+uint64(e.ttl)
+			_, found, _ := c.Get(e.key)
+			if found == expired {
+				t.Fatalf("block=%d key=%q (ttl=%d): found=%v, want expired=%v",
+					checkBlock, e.key, e.ttl, found, expired)
+			}
+		}
+	}
+}
+
+
