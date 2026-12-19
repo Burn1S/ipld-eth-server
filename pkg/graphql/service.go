@@ -28,6 +28,7 @@ import (
 	"github.com/graph-gophers/graphql-go"
 	"github.com/graph-gophers/graphql-go/relay"
 
+	"github.com/cerc-io/ipld-eth-server/v5/pkg/cache"
 	"github.com/cerc-io/ipld-eth-server/v5/pkg/eth"
 	"github.com/cerc-io/ipld-eth-server/v5/pkg/log"
 )
@@ -41,16 +42,27 @@ type Service struct {
 	backend  *eth.Backend     // The backend that queries will operate onn.
 	handler  http.Handler     // The `http.Handler` used to answer queries.
 	listener net.Listener     // The listening socket.
+
+	cache    *cache.Cache
+	cacheCfg *CacheConfig
 }
 
-// New constructs a new GraphQL service instance.
+// New constructs a new GraphQL service instance without a cache.
 func New(backend *eth.Backend, endpoint string, cors, vhosts []string, timeouts rpc.HTTPTimeouts) (*Service, error) {
+	return NewWithCache(backend, endpoint, cors, vhosts, timeouts, nil, nil)
+}
+
+// NewWithCache constructs a new GraphQL service instance with an optional
+// data cache. Passing nil for cache or cacheCfg disables caching.
+func NewWithCache(backend *eth.Backend, endpoint string, cors, vhosts []string, timeouts rpc.HTTPTimeouts, cache *cache.Cache, cacheCfg *CacheConfig) (*Service, error) {
 	return &Service{
 		endpoint: endpoint,
 		cors:     cors,
 		vhosts:   vhosts,
 		timeouts: timeouts,
 		backend:  backend,
+		cache:    cache,
+		cacheCfg: cacheCfg,
 	}, nil
 }
 
@@ -64,7 +76,7 @@ func (s *Service) APIs() []rpc.API { return nil }
 // layer was also initialized to spawn any goroutines required by the service.
 func (s *Service) Start(server *p2p.Server) error {
 	var err error
-	s.handler, err = NewHandler(s.backend)
+	s.handler, err = NewHandlerWithCache(s.backend, s.cache, s.cacheCfg)
 	if err != nil {
 		return err
 	}
@@ -84,7 +96,14 @@ func (s *Service) Start(server *p2p.Server) error {
 // NewHandler returns a new `http.Handler` that will answer GraphQL queries.
 // It additionally exports an interactive query browser on the / endpoint.
 func NewHandler(backend *eth.Backend) (http.Handler, error) {
-	q := Resolver{backend}
+	return NewHandlerWithCache(backend, nil, nil)
+}
+
+// NewHandlerWithCache returns a new `http.Handler` that will answer GraphQL
+// queries, optionally using a data cache. Passing nil for cache or cacheCfg
+// disables caching.
+func NewHandlerWithCache(backend *eth.Backend, cache *cache.Cache, cacheCfg *CacheConfig) (http.Handler, error) {
+	q := Resolver{backend: backend, cache: cache, cacheCfg: cacheCfg}
 
 	s, err := graphql.ParseSchema(schema, &q)
 	if err != nil {

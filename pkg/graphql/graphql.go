@@ -34,6 +34,7 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/cerc-io/ipld-eth-server/v5/pkg/cache"
 	"github.com/cerc-io/ipld-eth-server/v5/pkg/eth"
 	state "github.com/cerc-io/ipld-eth-statedb/direct_by_leaf"
 )
@@ -42,9 +43,34 @@ var (
 	errBlockInvariant = errors.New("block objects must be instantiated with at least one of num or hash")
 )
 
+// CacheConfig holds the configuration for the GraphQL-level data cache.
+//
+// NOTE: this mirrors serve.CacheConfig but is defined locally to avoid an
+// import cycle (pkg/serve imports pkg/graphql transitively via pkg/eth). It is
+// populated by the caller from the serve.Config.
+type CacheConfig struct {
+	Enabled   bool
+	SizeMB    int
+	TTLBlocks map[string]int
+}
+
+// blockNumberFrom extracts a concrete block number from a
+// rpc.BlockNumberOrHash for use as a cache entry's blockNumber. Tagged block
+// numbers (latest/earliest/pending) have no stable number and return false.
+func blockNumberFrom(blockNrOrHash rpc.BlockNumberOrHash) (uint64, bool) {
+	if number, ok := blockNrOrHash.Number(); ok {
+		if number == rpc.LatestBlockNumber || number == rpc.EarliestBlockNumber || number == rpc.PendingBlockNumber {
+			return 0, false
+		}
+		return uint64(number.Int64()), true
+	}
+	return 0, false
+}
+
 // Account represents an Ethereum account at a particular block.
 type Account struct {
 	backend       *eth.Backend
+	resolver      *Resolver
 	address       common.Address
 	blockNrOrHash rpc.BlockNumberOrHash
 }
@@ -60,40 +86,101 @@ func (a *Account) Address(ctx context.Context) (common.Address, error) {
 }
 
 func (a *Account) Balance(ctx context.Context) (hexutil.Big, error) {
+	if a.resolver != nil && a.resolver.cacheEnabled() {
+		cacheKey := fmt.Sprintf("balance:%s:%s", a.address.Hex(), a.blockNrOrHash.String())
+		if cached, found, err := a.resolver.cache.Get(cacheKey); found && err == nil {
+			if bal, ok := cached.(hexutil.Big); ok {
+				return bal, nil
+			}
+		}
+	}
+
 	state, err := a.getState(ctx)
 	if err != nil {
 		return hexutil.Big{}, err
 	}
-	return hexutil.Big(*state.GetBalance(a.address).ToBig()), nil
+	bal := hexutil.Big(*state.GetBalance(a.address).ToBig())
+	if a.resolver != nil && a.resolver.cacheEnabled() {
+		if bn, ok := blockNumberFrom(a.blockNrOrHash); ok {
+			_ = a.resolver.cache.Set(fmt.Sprintf("balance:%s:%s", a.address.Hex(), a.blockNrOrHash.String()), bal, a.resolver.cacheTTL("balances"), bn)
+		}
+	}
+	return bal, nil
 }
 
 func (a *Account) TransactionCount(ctx context.Context) (hexutil.Uint64, error) {
+	if a.resolver != nil && a.resolver.cacheEnabled() {
+		cacheKey := fmt.Sprintf("nonce:%s:%s", a.address.Hex(), a.blockNrOrHash.String())
+		if cached, found, err := a.resolver.cache.Get(cacheKey); found && err == nil {
+			if nonce, ok := cached.(hexutil.Uint64); ok {
+				return nonce, nil
+			}
+		}
+	}
+
 	state, err := a.getState(ctx)
 	if err != nil {
 		return 0, err
 	}
-	return hexutil.Uint64(state.GetNonce(a.address)), nil
+	nonce := hexutil.Uint64(state.GetNonce(a.address))
+	if a.resolver != nil && a.resolver.cacheEnabled() {
+		if bn, ok := blockNumberFrom(a.blockNrOrHash); ok {
+			_ = a.resolver.cache.Set(fmt.Sprintf("nonce:%s:%s", a.address.Hex(), a.blockNrOrHash.String()), nonce, a.resolver.cacheTTL("balances"), bn)
+		}
+	}
+	return nonce, nil
 }
 
 func (a *Account) Code(ctx context.Context) (hexutil.Bytes, error) {
+	if a.resolver != nil && a.resolver.cacheEnabled() {
+		cacheKey := fmt.Sprintf("code:%s:%s", a.address.Hex(), a.blockNrOrHash.String())
+		if cached, found, err := a.resolver.cache.Get(cacheKey); found && err == nil {
+			if code, ok := cached.(hexutil.Bytes); ok {
+				return code, nil
+			}
+		}
+	}
+
 	state, err := a.getState(ctx)
 	if err != nil {
 		return hexutil.Bytes{}, err
 	}
-	return hexutil.Bytes(state.GetCode(a.address)), nil
+	code := hexutil.Bytes(state.GetCode(a.address))
+	if a.resolver != nil && a.resolver.cacheEnabled() {
+		if bn, ok := blockNumberFrom(a.blockNrOrHash); ok {
+			_ = a.resolver.cache.Set(fmt.Sprintf("code:%s:%s", a.address.Hex(), a.blockNrOrHash.String()), code, a.resolver.cacheTTL("code"), bn)
+		}
+	}
+	return code, nil
 }
 
 func (a *Account) Storage(ctx context.Context, args struct{ Slot common.Hash }) (common.Hash, error) {
+	if a.resolver != nil && a.resolver.cacheEnabled() {
+		cacheKey := fmt.Sprintf("storage:%s:%s:%s", a.address.Hex(), args.Slot.Hex(), a.blockNrOrHash.String())
+		if cached, found, err := a.resolver.cache.Get(cacheKey); found && err == nil {
+			if slot, ok := cached.(common.Hash); ok {
+				return slot, nil
+			}
+		}
+	}
+
 	state, err := a.getState(ctx)
 	if err != nil {
 		return common.Hash{}, err
 	}
-	return state.GetState(a.address, args.Slot), nil
+	slot := state.GetState(a.address, args.Slot)
+	if a.resolver != nil && a.resolver.cacheEnabled() {
+		if bn, ok := blockNumberFrom(a.blockNrOrHash); ok {
+			_ = a.resolver.cache.Set(fmt.Sprintf("storage:%s:%s:%s", a.address.Hex(), args.Slot.Hex(), a.blockNrOrHash.String()), slot, a.resolver.cacheTTL("storage"), bn)
+		}
+	}
+	return slot, nil
 }
 
 // Log represents an individual log message. All arguments are mandatory.
 type Log struct {
 	backend     *eth.Backend
+	resolver    *Resolver
 	transaction *Transaction
 	log         *types.Log
 	cid         string
@@ -111,6 +198,7 @@ func (l *Log) Transaction(_ context.Context) *Transaction {
 func (l *Log) Account(_ context.Context, args BlockNumberArgs) *Account {
 	return &Account{
 		backend:       l.backend,
+		resolver:      l.resolver,
 		address:       l.log.Address,
 		blockNrOrHash: args.NumberOrLatest(),
 	}
@@ -154,25 +242,43 @@ func (l *Log) ReceiptCID(_ context.Context) string {
 // Transaction represents an Ethereum transaction.
 // backend and hash are mandatory; all others will be fetched when required.
 type Transaction struct {
-	backend *eth.Backend
-	hash    common.Hash
-	tx      *types.Transaction
-	block   *Block
-	index   uint64
+	backend  *eth.Backend
+	resolver *Resolver
+	hash     common.Hash
+	tx       *types.Transaction
+	block    *Block
+	index    uint64
 }
 
 // resolve returns the internal transaction object, fetching it if needed.
 func (t *Transaction) resolve(ctx context.Context) (*types.Transaction, error) {
 	if t.tx == nil {
-		tx, blockHash, _, index := rawdb.ReadTransaction(t.backend.ChainDb(), t.hash)
+		if t.resolver != nil && t.resolver.cacheEnabled() {
+			cacheKey := fmt.Sprintf("tx:%s", t.hash.Hex())
+			if cached, found, err := t.resolver.cache.Get(cacheKey); found && err == nil {
+				if tx, ok := cached.(*types.Transaction); ok {
+					t.tx = tx
+				}
+			}
+		}
+	}
+	if t.tx != nil {
+		return t.tx, nil
+	}
+	if t.tx == nil {
+		tx, blockHash, blockNumber, index := rawdb.ReadTransaction(t.backend.ChainDb(), t.hash)
 		if tx != nil {
 			t.tx = tx
 			blockNrOrHash := rpc.BlockNumberOrHashWithHash(blockHash, false)
 			t.block = &Block{
 				backend:      t.backend,
+				resolver:     t.resolver,
 				numberOrHash: &blockNrOrHash,
 			}
 			t.index = index
+			if t.resolver != nil && t.resolver.cacheEnabled() {
+				_ = t.resolver.cache.Set(fmt.Sprintf("tx:%s", t.hash.Hex()), tx, t.resolver.cacheTTL("transactions"), blockNumber)
+			}
 		}
 	}
 	return t.tx, nil
@@ -233,6 +339,7 @@ func (t *Transaction) To(ctx context.Context, args BlockNumberArgs) (*Account, e
 	}
 	return &Account{
 		backend:       t.backend,
+		resolver:      t.resolver,
 		address:       *to,
 		blockNrOrHash: args.NumberOrLatest(),
 	}, nil
@@ -248,6 +355,7 @@ func (t *Transaction) From(ctx context.Context, args BlockNumberArgs) (*Account,
 
 	return &Account{
 		backend:       t.backend,
+		resolver:      t.resolver,
 		address:       from,
 		blockNrOrHash: args.NumberOrLatest(),
 	}, nil
@@ -320,6 +428,7 @@ func (t *Transaction) CreatedContract(ctx context.Context, args BlockNumberArgs)
 	}
 	return &Account{
 		backend:       t.backend,
+		resolver:      t.resolver,
 		address:       receipt.ContractAddress,
 		blockNrOrHash: args.NumberOrLatest(),
 	}, nil
@@ -334,6 +443,7 @@ func (t *Transaction) Logs(ctx context.Context) (*[]*Log, error) {
 	for _, log := range receipt.Logs {
 		ret = append(ret, &Log{
 			backend:     t.backend,
+			resolver:    t.resolver,
 			transaction: t,
 			log:         log,
 		})
@@ -375,6 +485,7 @@ type BlockType int
 // when required.
 type Block struct {
 	backend      *eth.Backend
+	resolver     *Resolver
 	numberOrHash *rpc.BlockNumberOrHash
 	hash         common.Hash
 	header       *types.Header
@@ -392,6 +503,20 @@ func (b *Block) resolve(ctx context.Context) (*types.Block, error) {
 		latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 		b.numberOrHash = &latest
 	}
+
+	if b.resolver != nil && b.resolver.cacheEnabled() {
+		cacheKey := b.blockCacheKey()
+		if cached, found, err := b.resolver.cache.Get(cacheKey); found && err == nil {
+			if block, ok := cached.(*types.Block); ok {
+				b.block = block
+				if b.header == nil {
+					b.header = block.Header()
+				}
+				return block, nil
+			}
+		}
+	}
+
 	var err error
 	b.block, err = b.backend.BlockByNumberOrHash(ctx, *b.numberOrHash)
 	if b.block != nil && b.header == nil {
@@ -399,6 +524,9 @@ func (b *Block) resolve(ctx context.Context) (*types.Block, error) {
 		if hash, ok := b.numberOrHash.Hash(); ok {
 			b.hash = hash
 		}
+	}
+	if b.block != nil && b.resolver != nil && b.resolver.cacheEnabled() {
+		_ = b.resolver.cache.Set(b.blockCacheKey(), b.block, b.resolver.cacheTTL("block_headers"), b.block.NumberU64())
 	}
 	return b.block, err
 }
@@ -410,13 +538,27 @@ func (b *Block) resolveHeader(ctx context.Context) (*types.Header, error) {
 	if b.numberOrHash == nil && b.hash == (common.Hash{}) {
 		return nil, errBlockInvariant
 	}
-	var err error
-	if b.header == nil {
-		if b.hash != (common.Hash{}) {
-			b.header, err = b.backend.HeaderByHash(ctx, b.hash)
-		} else {
-			b.header, err = b.backend.HeaderByNumberOrHash(ctx, *b.numberOrHash)
+
+	if b.header == nil && b.resolver != nil && b.resolver.cacheEnabled() {
+		cacheKey := b.headerCacheKey()
+		if cached, found, err := b.resolver.cache.Get(cacheKey); found && err == nil {
+			if header, ok := cached.(*types.Header); ok {
+				b.header = header
+			}
 		}
+	}
+	if b.header != nil {
+		return b.header, nil
+	}
+
+	var err error
+	if b.hash != (common.Hash{}) {
+		b.header, err = b.backend.HeaderByHash(ctx, b.hash)
+	} else {
+		b.header, err = b.backend.HeaderByNumberOrHash(ctx, *b.numberOrHash)
+	}
+	if b.header != nil && b.resolver != nil && b.resolver.cacheEnabled() {
+		_ = b.resolver.cache.Set(b.headerCacheKey(), b.header, b.resolver.cacheTTL("block_headers"), b.header.Number.Uint64())
 	}
 	return b.header, err
 }
@@ -433,13 +575,62 @@ func (b *Block) resolveReceipts(ctx context.Context) ([]*types.Receipt, error) {
 			}
 			hash = header.Hash()
 		}
+
+		if b.resolver != nil && b.resolver.cacheEnabled() {
+			cacheKey := fmt.Sprintf("receipts:%s", hash.Hex())
+			if cached, found, err := b.resolver.cache.Get(cacheKey); found && err == nil {
+				if receipts, ok := cached.([]*types.Receipt); ok {
+					b.receipts = receipts
+					return receipts, nil
+				}
+			}
+		}
+
 		receipts, err := b.backend.GetReceipts(ctx, hash)
 		if err != nil {
 			return nil, err
 		}
 		b.receipts = []*types.Receipt(receipts)
+		if b.resolver != nil && b.resolver.cacheEnabled() {
+			if header, err := b.resolveHeader(ctx); err == nil {
+				_ = b.resolver.cache.Set(fmt.Sprintf("receipts:%s", hash.Hex()), b.receipts, b.resolver.cacheTTL("transactions"), header.Number.Uint64())
+			}
+		}
 	}
 	return b.receipts, nil
+}
+
+// blockCacheKey returns the cache key for the block identified by
+// numberOrHash. For hash-based lookups the hash is used; otherwise the block
+// number (or "latest") is used.
+func (b *Block) blockCacheKey() string {
+	if b.numberOrHash != nil {
+		if hash, ok := b.numberOrHash.Hash(); ok {
+			return fmt.Sprintf("block:hash:%s", hash.Hex())
+		}
+	}
+	if b.hash != (common.Hash{}) {
+		return fmt.Sprintf("block:hash:%s", b.hash.Hex())
+	}
+	if b.numberOrHash != nil {
+		if number, ok := b.numberOrHash.Number(); ok {
+			return fmt.Sprintf("block:number:%d", number.Int64())
+		}
+	}
+	return fmt.Sprintf("block:hash:%s", b.hash.Hex())
+}
+
+// headerCacheKey returns the cache key for the header identified by the block.
+func (b *Block) headerCacheKey() string {
+	if b.hash != (common.Hash{}) {
+		return fmt.Sprintf("header:hash:%s", b.hash.Hex())
+	}
+	if b.numberOrHash != nil {
+		if number, ok := b.numberOrHash.Number(); ok {
+			return fmt.Sprintf("header:number:%d", number.Int64())
+		}
+	}
+	return ""
 }
 
 func (b *Block) Number(ctx context.Context) (hexutil.Uint64, error) {
@@ -489,6 +680,7 @@ func (b *Block) Parent(ctx context.Context) (*Block, error) {
 		num := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(b.header.Number.Uint64() - 1))
 		return &Block{
 			backend:      b.backend,
+			resolver:     b.resolver,
 			numberOrHash: &num,
 			hash:         b.header.ParentHash,
 		}, nil
@@ -579,6 +771,7 @@ func (b *Block) Ommers(ctx context.Context) (*[]*Block, error) {
 		blockNumberOrHash := rpc.BlockNumberOrHashWithHash(uncle.Hash(), false)
 		ret = append(ret, &Block{
 			backend:      b.backend,
+			resolver:     b.resolver,
 			numberOrHash: &blockNumberOrHash,
 			header:       uncle,
 		})
@@ -649,6 +842,7 @@ func (b *Block) Miner(ctx context.Context, args BlockNumberArgs) (*Account, erro
 	}
 	return &Account{
 		backend:       b.backend,
+		resolver:      b.resolver,
 		address:       header.Coinbase,
 		blockNrOrHash: args.NumberOrLatest(),
 	}, nil
@@ -671,11 +865,12 @@ func (b *Block) Transactions(ctx context.Context) (*[]*Transaction, error) {
 	ret := make([]*Transaction, 0, len(block.Transactions()))
 	for i, tx := range block.Transactions() {
 		ret = append(ret, &Transaction{
-			backend: b.backend,
-			hash:    tx.Hash(),
-			tx:      tx,
-			block:   b,
-			index:   uint64(i),
+			backend:  b.backend,
+			resolver: b.resolver,
+			hash:     tx.Hash(),
+			tx:       tx,
+			block:    b,
+			index:    uint64(i),
 		})
 	}
 	return &ret, nil
@@ -692,11 +887,12 @@ func (b *Block) TransactionAt(ctx context.Context, args struct{ Index int32 }) (
 	}
 	tx := txs[args.Index]
 	return &Transaction{
-		backend: b.backend,
-		hash:    tx.Hash(),
-		tx:      tx,
-		block:   b,
-		index:   uint64(args.Index),
+		backend:  b.backend,
+		resolver: b.resolver,
+		hash:     tx.Hash(),
+		tx:       tx,
+		block:    b,
+		index:    uint64(args.Index),
 	}, nil
 }
 
@@ -713,6 +909,7 @@ func (b *Block) OmmerAt(ctx context.Context, args struct{ Index int32 }) (*Block
 	blockNumberOrHash := rpc.BlockNumberOrHashWithHash(uncle.Hash(), false)
 	return &Block{
 		backend:      b.backend,
+		resolver:     b.resolver,
 		numberOrHash: &blockNumberOrHash,
 		header:       uncle,
 	}, nil
@@ -739,7 +936,7 @@ type BlockFilterCriteria struct {
 
 // runFilter accepts a filter and executes it, returning all its results as
 // `Log` objects.
-func runFilter(ctx context.Context, be *eth.Backend, filter *filters.Filter) ([]*Log, error) {
+func runFilter(ctx context.Context, r *Resolver, be *eth.Backend, filter *filters.Filter) ([]*Log, error) {
 	logs, err := filter.Logs(ctx)
 	if err != nil || logs == nil {
 		return nil, err
@@ -748,7 +945,8 @@ func runFilter(ctx context.Context, be *eth.Backend, filter *filters.Filter) ([]
 	for _, log := range logs {
 		ret = append(ret, &Log{
 			backend:     be,
-			transaction: &Transaction{backend: be, hash: log.TxHash},
+			resolver:    r,
+			transaction: &Transaction{backend: be, resolver: r, hash: log.TxHash},
 			log:         log,
 		})
 	}
@@ -776,7 +974,7 @@ func (b *Block) Logs(ctx context.Context, args struct{ Filter BlockFilterCriteri
 	filterSys := filters.NewFilterSystem(b.backend, filters.Config{})
 	filter := filterSys.NewBlockFilter(hash, addresses, topics)
 	// Run the filter and return all the logs
-	return runFilter(ctx, b.backend, filter)
+	return runFilter(ctx, b.resolver, b.backend, filter)
 }
 
 func (b *Block) Account(ctx context.Context, args struct {
@@ -790,6 +988,7 @@ func (b *Block) Account(ctx context.Context, args struct {
 	}
 	return &Account{
 		backend:       b.backend,
+		resolver:      b.resolver,
 		address:       args.Address,
 		blockNrOrHash: *b.numberOrHash,
 	}, nil
@@ -853,6 +1052,23 @@ func (b *Block) Call(ctx context.Context, args struct {
 // Resolver is the top-level object in the GraphQL hierarchy.
 type Resolver struct {
 	backend *eth.Backend
+
+	cache    *cache.Cache
+	cacheCfg *CacheConfig
+}
+
+// cacheEnabled reports whether the GraphQL-level cache is active.
+func (r *Resolver) cacheEnabled() bool {
+	return r != nil && r.cache != nil && r.cacheCfg != nil && r.cacheCfg.Enabled
+}
+
+// cacheTTL returns the TTL (in blocks) configured for the given data type, or
+// 0 if no TTL is configured for that type.
+func (r *Resolver) cacheTTL(dataType string) int {
+	if r == nil || r.cacheCfg == nil || r.cacheCfg.TTLBlocks == nil {
+		return 0
+	}
+	return r.cacheCfg.TTLBlocks[dataType]
 }
 
 func (r *Resolver) Block(ctx context.Context, args struct {
@@ -865,18 +1081,21 @@ func (r *Resolver) Block(ctx context.Context, args struct {
 		numberOrHash := rpc.BlockNumberOrHashWithNumber(number)
 		block = &Block{
 			backend:      r.backend,
+			resolver:     r,
 			numberOrHash: &numberOrHash,
 		}
 	} else if args.Hash != nil {
 		numberOrHash := rpc.BlockNumberOrHashWithHash(*args.Hash, false)
 		block = &Block{
 			backend:      r.backend,
+			resolver:     r,
 			numberOrHash: &numberOrHash,
 		}
 	} else {
 		numberOrHash := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 		block = &Block{
 			backend:      r.backend,
+			resolver:     r,
 			numberOrHash: &numberOrHash,
 		}
 	}
@@ -916,6 +1135,7 @@ func (r *Resolver) Blocks(ctx context.Context, args struct {
 		numberOrHash := rpc.BlockNumberOrHashWithNumber(i)
 		ret = append(ret, &Block{
 			backend:      r.backend,
+			resolver:     r,
 			numberOrHash: &numberOrHash,
 		})
 	}
@@ -924,8 +1144,9 @@ func (r *Resolver) Blocks(ctx context.Context, args struct {
 
 func (r *Resolver) Transaction(ctx context.Context, args struct{ Hash common.Hash }) (*Transaction, error) {
 	tx := &Transaction{
-		backend: r.backend,
-		hash:    args.Hash,
+		backend:  r.backend,
+		resolver: r,
+		hash:     args.Hash,
 	}
 	// Resolve the transaction; if it doesn't exist, return nil.
 	t, err := tx.resolve(ctx)
@@ -978,7 +1199,7 @@ func (r *Resolver) Logs(ctx context.Context, args struct{ Filter FilterCriteria 
 	// Construct the range filter
 	filterSys := filters.NewFilterSystem(r.backend, filters.Config{})
 	filter := filterSys.NewRangeFilter(begin, end, addresses, topics)
-	return runFilter(ctx, r.backend, filter)
+	return runFilter(ctx, r, r.backend, filter)
 }
 
 // StorageResult represents a storage slot value. All arguments are mandatory.
@@ -1005,6 +1226,15 @@ func (r *Resolver) GetStorageAt(ctx context.Context, args struct {
 	Contract  common.Address
 	Slot      common.Hash
 }) (*StorageResult, error) {
+	if r.cacheEnabled() {
+		cacheKey := fmt.Sprintf("storage:%s:%s:%s", args.Contract.Hex(), args.Slot.Hex(), args.BlockHash.Hex())
+		if cached, found, err := r.cache.Get(cacheKey); found && err == nil {
+			if res, ok := cached.(*StorageResult); ok {
+				return res, nil
+			}
+		}
+	}
+
 	cid, nodeRLP, err := r.backend.Retriever.RetrieveStorageAndRLP(args.Contract, args.Slot, args.BlockHash)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -1017,7 +1247,11 @@ func (r *Resolver) GetStorageAt(ctx context.Context, args struct {
 		return nil, err
 	}
 	if bytes.Equal(valueRLP, eth.EmptyNodeValue) {
-		return &StorageResult{value: eth.EmptyNodeValue, cid: cid, ipldBlock: nodeRLP}, nil
+		res := &StorageResult{value: eth.EmptyNodeValue, cid: cid, ipldBlock: nodeRLP}
+		if r.cacheEnabled() {
+			_ = r.cache.Set(fmt.Sprintf("storage:%s:%s:%s", args.Contract.Hex(), args.Slot.Hex(), args.BlockHash.Hex()), res, r.cacheTTL("storage"), 0)
+		}
+		return res, nil
 	}
 	var value interface{}
 	err = rlp.DecodeBytes(valueRLP, &value)
@@ -1025,7 +1259,11 @@ func (r *Resolver) GetStorageAt(ctx context.Context, args struct {
 		return nil, err
 	}
 
-	return &StorageResult{value: value.([]byte), cid: cid, ipldBlock: nodeRLP}, nil
+	res := &StorageResult{value: value.([]byte), cid: cid, ipldBlock: nodeRLP}
+	if r.cacheEnabled() {
+		_ = r.cache.Set(fmt.Sprintf("storage:%s:%s:%s", args.Contract.Hex(), args.Slot.Hex(), args.BlockHash.Hex()), res, r.cacheTTL("storage"), 0)
+	}
+	return res, nil
 }
 
 func (r *Resolver) GetLogs(ctx context.Context, args struct {
@@ -1039,6 +1277,15 @@ func (r *Resolver) GetLogs(ctx context.Context, args struct {
 		filter.LogAddresses = make([]string, len(*args.Addresses))
 		for i, address := range *args.Addresses {
 			filter.LogAddresses[i] = address.String()
+		}
+	}
+
+	if r.cacheEnabled() {
+		cacheKey := fmt.Sprintf("logs:%s", args.BlockHash.Hex())
+		if cached, found, err := r.cache.Get(cacheKey); found && err == nil {
+			if logs, ok := cached.(*[]*Log); ok {
+				return logs, nil
+			}
 		}
 	}
 
@@ -1066,15 +1313,26 @@ func (r *Resolver) GetLogs(ctx context.Context, args struct {
 	for _, l := range rctLog {
 		ret = append(ret, &Log{
 			backend:    r.backend,
+			resolver:   r,
 			log:        l.Log,
 			cid:        l.CID,
 			receiptCID: l.RctCID,
 			ipldBlock:  l.LogLeafData,
 			transaction: &Transaction{
-				hash: l.Log.TxHash,
+				backend:  r.backend,
+				resolver: r,
+				hash:     l.Log.TxHash,
 			},
 			status: l.RctStatus,
 		})
+	}
+
+	if r.cacheEnabled() {
+		bn := uint64(0)
+		if args.BlockNumber != nil {
+			bn = args.BlockNumber.ToInt().Uint64()
+		}
+		_ = r.cache.Set(fmt.Sprintf("logs:%s", args.BlockHash.Hex()), &ret, r.cacheTTL("logs"), bn)
 	}
 
 	return &ret, nil
@@ -1262,6 +1520,22 @@ type EthHeaderCIDCondition struct {
 func (r *Resolver) AllEthHeaderCids(ctx context.Context, args struct {
 	Condition *EthHeaderCIDCondition
 }) (*EthHeaderCIDsConnection, error) {
+	var cacheKey string
+	if r.cacheEnabled() {
+		if args.Condition.BlockHash != nil {
+			cacheKey = fmt.Sprintf("headercids:hash:%s", *args.Condition.BlockHash)
+		} else if args.Condition.BlockNumber != nil {
+			cacheKey = fmt.Sprintf("headercids:number:%s", args.Condition.BlockNumber.String())
+		}
+		if cacheKey != "" {
+			if cached, found, err := r.cache.Get(cacheKey); found && err == nil {
+				if res, ok := cached.(*EthHeaderCIDsConnection); ok {
+					return res, nil
+				}
+			}
+		}
+	}
+
 	var headerCIDs []eth.HeaderCIDRecord
 	var err error
 	if args.Condition.BlockHash != nil {
@@ -1324,9 +1598,15 @@ func (r *Resolver) AllEthHeaderCids(ctx context.Context, args struct {
 		resultNodes = append(resultNodes, &ethHeaderCIDNode)
 	}
 
-	return &EthHeaderCIDsConnection{
-		nodes: resultNodes,
-	}, nil
+	result := &EthHeaderCIDsConnection{nodes: resultNodes}
+	if r.cacheEnabled() && cacheKey != "" {
+		bn := uint64(0)
+		if args.Condition.BlockNumber != nil {
+			bn = args.Condition.BlockNumber.ToInt().Uint64()
+		}
+		_ = r.cache.Set(cacheKey, result, r.cacheTTL("block_headers"), bn)
+	}
+	return result, nil
 }
 
 func (r *Resolver) EthTransactionCidByTxHash(ctx context.Context, args struct {
@@ -1335,13 +1615,22 @@ func (r *Resolver) EthTransactionCidByTxHash(ctx context.Context, args struct {
 }) (*EthTransactionCID, error) {
 	// Need not check args.BlockNumber for nil as .ToInt() uses a pointer receiver and returns nil if BlockNumber is nil
 	// https://stackoverflow.com/questions/42238624/calling-a-method-on-a-nil-struct-pointer-doesnt-panic-why-not
+	if r.cacheEnabled() {
+		cacheKey := fmt.Sprintf("txcid:%s", args.TxHash)
+		if cached, found, err := r.cache.Get(cacheKey); found && err == nil {
+			if res, ok := cached.(*EthTransactionCID); ok {
+				return res, nil
+			}
+		}
+	}
+
 	txCID, err := r.backend.Retriever.RetrieveTxCIDByHash(args.TxHash, args.BlockNumber.ToInt())
 
 	if err != nil {
 		return nil, err
 	}
 
-	return &EthTransactionCID{
+	res := &EthTransactionCID{
 		cid:    txCID.CID,
 		txHash: txCID.TxHash,
 		index:  int32(txCID.Index),
@@ -1351,5 +1640,13 @@ func (r *Resolver) EthTransactionCidByTxHash(ctx context.Context, args struct {
 			key:  txCID.IPLD.Key,
 			data: Bytes(txCID.IPLD.Data).String(),
 		},
-	}, nil
+	}
+	if r.cacheEnabled() {
+		bn := uint64(0)
+		if args.BlockNumber != nil {
+			bn = args.BlockNumber.ToInt().Uint64()
+		}
+		_ = r.cache.Set(fmt.Sprintf("txcid:%s", args.TxHash), res, r.cacheTTL("transactions"), bn)
+	}
+	return res, nil
 }
