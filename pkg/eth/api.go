@@ -134,6 +134,17 @@ func (pea *PublicEthAPI) cacheEnabled() bool {
 	return pea.cache != nil && pea.cacheCfg != nil && pea.cacheCfg.Enabled
 }
 
+// invalidateCacheUpTo invalidates all cache entries whose embedded block
+// number is less than or equal to blockNumber, and advances the cache's notion
+// of the current chain head. It is a no-op when the cache is disabled.
+func (pea *PublicEthAPI) invalidateCacheUpTo(blockNumber uint64) {
+	if !pea.cacheEnabled() {
+		return
+	}
+	pea.cache.InvalidateUpTo(blockNumber)
+	pea.cache.SetCurrentBlock(blockNumber)
+}
+
 // cacheTTL returns the TTL (in blocks) configured for the given data type, or
 // 0 if no TTL is configured for that type.
 func (pea *PublicEthAPI) cacheTTL(dataType string) int {
@@ -258,9 +269,7 @@ func (pea *PublicEthAPI) rpcMarshalHeader(header *types.Header) (map[string]inte
 // BlockNumber returns the block number of the chain head.
 func (pea *PublicEthAPI) BlockNumber() hexutil.Uint64 {
 	number, _ := pea.B.Retriever.RetrieveLastBlockNumber()
-	if pea.cacheEnabled() {
-		pea.cache.SetCurrentBlock(uint64(number))
-	}
+	pea.invalidateCacheUpTo(uint64(number))
 	return hexutil.Uint64(number)
 }
 
@@ -1478,7 +1487,11 @@ func (pea *PublicEthAPI) writeStateDiffAt(height int64) {
 	log.Debugf("Calling statediff_writeStateDiffAt(%d)", height)
 	if err := pea.rpc.CallContext(ctx, &data, "statediff_writeStateDiffAt", uint64(height), params); err != nil {
 		log.Errorf("writeStateDiffAt %d failed with err %s", height, err.Error())
+		return
 	}
+	// A new block has been written into the index; invalidate any cached data
+	// for block numbers up to and including the new height.
+	pea.invalidateCacheUpTo(uint64(height))
 }
 
 // writeStateDiffFor calls out to the proxy statediffing geth client to fill in a gap in the index

@@ -1071,6 +1071,17 @@ func (r *Resolver) cacheTTL(dataType string) int {
 	return r.cacheCfg.TTLBlocks[dataType]
 }
 
+// invalidateCacheUpTo invalidates all cache entries whose embedded block
+// number is less than or equal to blockNumber, and advances the cache's notion
+// of the current chain head. It is a no-op when the cache is disabled.
+func (r *Resolver) invalidateCacheUpTo(blockNumber uint64) {
+	if !r.cacheEnabled() {
+		return
+	}
+	r.cache.InvalidateUpTo(blockNumber)
+	r.cache.SetCurrentBlock(blockNumber)
+}
+
 func (r *Resolver) Block(ctx context.Context, args struct {
 	Number *hexutil.Uint64
 	Hash   *common.Hash
@@ -1126,6 +1137,9 @@ func (r *Resolver) Blocks(ctx context.Context, args struct {
 			return []*Block{}, nil
 		}
 		to = rpc.BlockNumber(block.Number().Int64())
+		// The latest block height was just observed; invalidate any cached
+		// data at or below it.
+		r.invalidateCacheUpTo(block.Number().Uint64())
 	}
 	if to < from {
 		return []*Block{}, nil
