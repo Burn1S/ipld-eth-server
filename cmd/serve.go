@@ -31,6 +31,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 
+	"github.com/cerc-io/ipld-eth-server/v5/pkg/cache"
 	"github.com/cerc-io/ipld-eth-server/v5/pkg/graphql"
 	srpc "github.com/cerc-io/ipld-eth-server/v5/pkg/rpc"
 	s "github.com/cerc-io/ipld-eth-server/v5/pkg/serve"
@@ -145,7 +146,21 @@ func startEthGraphQL(server s.Server, settings *s.Config) (graphQLServer *graphq
 		logWithCommand.Debug("starting up ETH GraphQL server")
 		endPoint := settings.EthGraphqlEndpoint
 		if endPoint != "" {
-			graphQLServer, err = graphql.New(server.Backend(), endPoint, nil, []string{"*"}, rpc.HTTPTimeouts{})
+			// Build the GraphQL-level cache if caching is enabled. When
+			// disabled (or unconfigured) nil is passed so the resolvers behave
+			// exactly as before.
+			var gqlCache *cache.Cache
+			var gqlCacheCfg *graphql.CacheConfig
+			if settings.Cache != nil && settings.Cache.Enabled {
+				gqlCache = cache.New(cache.WithMaxSize(settings.Cache.SizeMB * 1024 * 1024 / 256))
+				gqlCacheCfg = &graphql.CacheConfig{
+					Enabled:   settings.Cache.Enabled,
+					SizeMB:    settings.Cache.SizeMB,
+					TTLBlocks: settings.Cache.TTLBlocks,
+				}
+			}
+
+			graphQLServer, err = graphql.NewWithCache(server.Backend(), endPoint, nil, []string{"*"}, rpc.HTTPTimeouts{}, gqlCache, gqlCacheCfg)
 			if err != nil {
 				return
 			}
