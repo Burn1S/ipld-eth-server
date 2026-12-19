@@ -47,6 +47,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/holiman/uint256"
 
+	"github.com/cerc-io/ipld-eth-server/v5/pkg/cache"
 	"github.com/cerc-io/ipld-eth-server/v5/pkg/log"
 )
 
@@ -71,6 +72,17 @@ type APIConfig struct {
 	StateDiffTimeout time.Duration
 }
 
+// CacheConfig holds the configuration for the RPC-level data cache.
+//
+// NOTE: this mirrors serve.CacheConfig but is defined locally to avoid an
+// import cycle (pkg/serve imports pkg/eth). It is populated by the caller
+// from the serve.Config and passed into NewPublicEthAPI.
+type CacheConfig struct {
+	Enabled   bool
+	SizeMB    int
+	TTLBlocks map[string]int
+}
+
 // PublicEthAPI is the eth namespace API
 type PublicEthAPI struct {
 	// Local db backend
@@ -78,10 +90,13 @@ type PublicEthAPI struct {
 	rpc       *rpc.Client
 	ethClient *ethclient.Client
 	config    APIConfig
+
+	cache    *cache.Cache
+	cacheCfg *CacheConfig
 }
 
 // NewPublicEthAPI creates a new PublicEthAPI with the provided underlying Backend
-func NewPublicEthAPI(b *Backend, client *rpc.Client, config APIConfig) (*PublicEthAPI, error) {
+func NewPublicEthAPI(b *Backend, client *rpc.Client, config APIConfig, cache *cache.Cache, cacheCfg *CacheConfig) (*PublicEthAPI, error) {
 	if b == nil {
 		return nil, errors.New("ipld-eth-server must be configured with an ethereum backend")
 	}
@@ -103,14 +118,44 @@ func NewPublicEthAPI(b *Backend, client *rpc.Client, config APIConfig) (*PublicE
 		rpc:       client,
 		ethClient: ethClient,
 		config:    config,
+		cache:     cache,
+		cacheCfg:  cacheCfg,
 	}, nil
 }
 
 /*
-
+ 
 Headers and blocks
-
+ 
 */
+
+// cacheEnabled reports whether the RPC-level cache is active.
+func (pea *PublicEthAPI) cacheEnabled() bool {
+	return pea.cache != nil && pea.cacheCfg != nil && pea.cacheCfg.Enabled
+}
+
+// cacheTTL returns the TTL (in blocks) configured for the given data type, or
+// 0 if no TTL is configured for that type.
+func (pea *PublicEthAPI) cacheTTL(dataType string) int {
+	if pea.cacheCfg == nil || pea.cacheCfg.TTLBlocks == nil {
+		return 0
+	}
+	return pea.cacheCfg.TTLBlocks[dataType]
+}
+
+// blockNumberOrHash extracts a concrete block number from a
+// rpc.BlockNumberOrHash for use as the entry's blockNumber when populating the
+// cache. Tagged block numbers (latest/earliest/pending) have no stable number
+// and return false.
+func (pea *PublicEthAPI) blockNumberOrHash(blockNrOrHash rpc.BlockNumberOrHash) (uint64, bool) {
+	if number, ok := blockNrOrHash.Number(); ok {
+		if number == rpc.LatestBlockNumber || number == rpc.EarliestBlockNumber || number == rpc.PendingBlockNumber {
+			return 0, false
+		}
+		return uint64(number.Int64()), true
+	}
+	return 0, false
+}
 
 // decodeHash parses a hex-encoded 32-byte hash. The input may optionally
 // be prefixed by 0x and can have a byte length up to 32.
@@ -135,9 +180,25 @@ func decodeHash(s string) (h common.Hash, inputLength int, err error) {
 // * When blockNr is -1 the chain head is returned.
 // * We cannot support pending block calls since we do not have an active miner
 func (pea *PublicEthAPI) GetHeaderByNumber(ctx context.Context, number rpc.BlockNumber) (map[string]interface{}, error) {
+	if pea.cacheEnabled() {
+		cacheKey := fmt.Sprintf("header:number:%d", number.Int64())
+		if cached, found, err := pea.cache.Get(cacheKey); found && err == nil {
+			if res, ok := cached.(map[string]interface{}); ok {
+				return res, nil
+			}
+		}
+	}
+
 	header, err := pea.B.HeaderByNumber(ctx, number)
 	if header != nil && err == nil {
-		return pea.rpcMarshalHeader(header)
+		res, err := pea.rpcMarshalHeader(header)
+		if err != nil {
+			return nil, err
+		}
+		if pea.cacheEnabled() {
+			_ = pea.cache.Set(fmt.Sprintf("header:number:%d", number.Int64()), res, pea.cacheTTL("block_headers"), uint64(number.Int64()))
+		}
+		return res, nil
 	}
 	if pea.config.ProxyOnError {
 		if header, err := pea.ethClient.HeaderByNumber(ctx, big.NewInt(number.Int64())); header != nil && err == nil {
@@ -151,9 +212,21 @@ func (pea *PublicEthAPI) GetHeaderByNumber(ctx context.Context, number rpc.Block
 
 // GetHeaderByHash returns the requested header by hash.
 func (pea *PublicEthAPI) GetHeaderByHash(ctx context.Context, hash common.Hash) map[string]interface{} {
+	if pea.cacheEnabled() {
+		cacheKey := fmt.Sprintf("header:hash:%s", hash.Hex())
+		if cached, found, err := pea.cache.Get(cacheKey); found && err == nil {
+			if res, ok := cached.(map[string]interface{}); ok {
+				return res
+			}
+		}
+	}
+
 	header, err := pea.B.HeaderByHash(ctx, hash)
 	if header != nil && err == nil {
 		if res, err := pea.rpcMarshalHeader(header); err == nil {
+			if pea.cacheEnabled() {
+				_ = pea.cache.Set(fmt.Sprintf("header:hash:%s", hash.Hex()), res, pea.cacheTTL("block_headers"), header.Number.Uint64())
+			}
 			return res
 		}
 	}
@@ -185,6 +258,9 @@ func (pea *PublicEthAPI) rpcMarshalHeader(header *types.Header) (map[string]inte
 // BlockNumber returns the block number of the chain head.
 func (pea *PublicEthAPI) BlockNumber() hexutil.Uint64 {
 	number, _ := pea.B.Retriever.RetrieveLastBlockNumber()
+	if pea.cacheEnabled() {
+		pea.cache.SetCurrentBlock(uint64(number))
+	}
 	return hexutil.Uint64(number)
 }
 
@@ -194,9 +270,25 @@ func (pea *PublicEthAPI) BlockNumber() hexutil.Uint64 {
 //   - When fullTx is true all transactions in the block are returned, otherwise
 //     only the transaction hash is returned.
 func (pea *PublicEthAPI) GetBlockByNumber(ctx context.Context, number rpc.BlockNumber, fullTx bool) (map[string]interface{}, error) {
+	if pea.cacheEnabled() {
+		cacheKey := fmt.Sprintf("block:number:%d", number.Int64())
+		if cached, found, err := pea.cache.Get(cacheKey); found && err == nil {
+			if res, ok := cached.(map[string]interface{}); ok {
+				return res, nil
+			}
+		}
+	}
+
 	block, err := pea.B.BlockByNumber(ctx, number)
 	if block != nil && err == nil {
-		return pea.rpcMarshalBlock(block, true, fullTx)
+		res, err := pea.rpcMarshalBlock(block, true, fullTx)
+		if err != nil {
+			return nil, err
+		}
+		if pea.cacheEnabled() {
+			_ = pea.cache.Set(fmt.Sprintf("block:number:%d", number.Int64()), res, pea.cacheTTL("block_headers"), uint64(number.Int64()))
+		}
+		return res, nil
 	}
 
 	if pea.config.ProxyOnError {
@@ -212,9 +304,25 @@ func (pea *PublicEthAPI) GetBlockByNumber(ctx context.Context, number rpc.BlockN
 // GetBlockByHash returns the requested block. When fullTx is true all transactions in the block are returned in full
 // detail, otherwise only the transaction hash is returned.
 func (pea *PublicEthAPI) GetBlockByHash(ctx context.Context, hash common.Hash, fullTx bool) (map[string]interface{}, error) {
+	if pea.cacheEnabled() {
+		cacheKey := fmt.Sprintf("block:hash:%s", hash.Hex())
+		if cached, found, err := pea.cache.Get(cacheKey); found && err == nil {
+			if res, ok := cached.(map[string]interface{}); ok {
+				return res, nil
+			}
+		}
+	}
+
 	block, err := pea.B.BlockByHash(ctx, hash)
 	if block != nil && err == nil {
-		return pea.rpcMarshalBlock(block, true, fullTx)
+		res, err := pea.rpcMarshalBlock(block, true, fullTx)
+		if err != nil {
+			return nil, err
+		}
+		if pea.cacheEnabled() {
+			_ = pea.cache.Set(fmt.Sprintf("block:hash:%s", hash.Hex()), res, pea.cacheTTL("block_headers"), block.NumberU64())
+		}
+		return res, nil
 	}
 
 	if pea.config.ProxyOnError {
@@ -467,6 +575,15 @@ func (pea *PublicEthAPI) GetRawTransactionByBlockHashAndIndex(ctx context.Contex
 // GetTransactionByHash returns the transaction for the given hash
 // eth ipld-eth-server cannot currently handle pending/tx_pool txs
 func (pea *PublicEthAPI) GetTransactionByHash(ctx context.Context, hash common.Hash) (*RPCTransaction, error) {
+	if pea.cacheEnabled() {
+		cacheKey := fmt.Sprintf("tx:%s", hash.Hex())
+		if cached, found, err := pea.cache.Get(cacheKey); found && err == nil {
+			if tx, ok := cached.(*RPCTransaction); ok {
+				return tx, nil
+			}
+		}
+	}
+
 	_, tx, blockHash, blockNumber, index, err := pea.B.GetTransaction(ctx, hash)
 	if tx != nil && err == nil {
 		header, err := pea.B.HeaderByHash(ctx, blockHash)
@@ -474,7 +591,11 @@ func (pea *PublicEthAPI) GetTransactionByHash(ctx context.Context, hash common.H
 			return nil, err
 		}
 
-		return NewRPCTransaction(tx, blockHash, blockNumber, header.Time, index, header.BaseFee, pea.B.ChainConfig()), nil
+		rpcTx := NewRPCTransaction(tx, blockHash, blockNumber, header.Time, index, header.BaseFee, pea.B.ChainConfig())
+		if pea.cacheEnabled() {
+			_ = pea.cache.Set(fmt.Sprintf("tx:%s", hash.Hex()), rpcTx, pea.cacheTTL("transactions"), blockNumber)
+		}
+		return rpcTx, nil
 	}
 	if pea.config.ProxyOnError {
 		var tx *RPCTransaction
@@ -699,6 +820,15 @@ func (pea *PublicEthAPI) remoteGetTransactionReceipt(ctx context.Context, hash c
 //
 // https://github.com/ethereum/wiki/wiki/JSON-RPC#eth_getlogs
 func (pea *PublicEthAPI) GetLogs(ctx context.Context, crit filters.FilterCriteria) ([]*types.Log, error) {
+	if pea.cacheEnabled() {
+		cacheKey := pea.logsCacheKey(crit)
+		if cached, found, err := pea.cache.Get(cacheKey); found && err == nil {
+			if logs, ok := cached.([]*types.Log); ok {
+				return logs, nil
+			}
+		}
+	}
+
 	logs, err := pea.localGetLogs(crit)
 	if err != nil && pea.config.ProxyOnError {
 		var res []*types.Log
@@ -707,7 +837,44 @@ func (pea *PublicEthAPI) GetLogs(ctx context.Context, crit filters.FilterCriteri
 			return res, nil
 		}
 	}
+	if err == nil && pea.cacheEnabled() {
+		// Only cache successful local results; block number for TTL is taken
+		// from the ToBlock criteria (or the chain head, which is unknown here).
+		ttl := pea.cacheTTL("logs")
+		bn := pea.logsBlockNumber(crit)
+		if ttl > 0 {
+			_ = pea.cache.Set(pea.logsCacheKey(crit), logs, ttl, bn)
+		}
+	}
 	return logs, err
+}
+
+// logsCacheKey builds a stable cache key for a GetLogs request.
+func (pea *PublicEthAPI) logsCacheKey(crit filters.FilterCriteria) string {
+	if crit.BlockHash != nil {
+		return fmt.Sprintf("logs:%s", crit.BlockHash.Hex())
+	}
+	from := int64(0)
+	if crit.FromBlock != nil {
+		from = crit.FromBlock.Int64()
+	}
+	to := int64(-1)
+	if crit.ToBlock != nil {
+		to = crit.ToBlock.Int64()
+	}
+	return fmt.Sprintf("logs:range:%d:%d:%d", from, to, len(crit.Addresses))
+}
+
+// logsBlockNumber returns the block number to associate with a cached logs
+// entry for TTL purposes.
+func (pea *PublicEthAPI) logsBlockNumber(crit filters.FilterCriteria) uint64 {
+	if crit.ToBlock != nil {
+		return uint64(crit.ToBlock.Int64())
+	}
+	if crit.FromBlock != nil {
+		return uint64(crit.FromBlock.Int64())
+	}
+	return 0
 }
 
 func (pea *PublicEthAPI) localGetLogs(crit filters.FilterCriteria) ([]*types.Log, error) {
@@ -803,10 +970,25 @@ State and Storage
 // given block number. The rpc.LatestBlockNumber and rpc.PendingBlockNumber meta
 // block numbers are also allowed.
 func (pea *PublicEthAPI) GetBalance(ctx context.Context, address common.Address, blockNrOrHash rpc.BlockNumberOrHash) (*hexutil.Big, error) {
+	if pea.cacheEnabled() {
+		cacheKey := fmt.Sprintf("balance:%s:%s", address.Hex(), blockNrOrHash.String())
+		if cached, found, err := pea.cache.Get(cacheKey); found && err == nil {
+			if bal, ok := cached.(*hexutil.Big); ok {
+				return bal, nil
+			}
+		}
+	}
+
 	bal, err := pea.localGetBalance(ctx, address, blockNrOrHash)
 	if err != nil && err != sql.ErrNoRows {
 		return nil, err
 	} else if bal != nil {
+		if pea.cacheEnabled() {
+			ttl := pea.cacheTTL("balances")
+			if bn, ok := pea.blockNumberOrHash(blockNrOrHash); ok && ttl > 0 {
+				_ = pea.cache.Set(fmt.Sprintf("balance:%s:%s", address.Hex(), blockNrOrHash.String()), bal, ttl, bn)
+			}
+		}
 		return bal, nil
 	}
 	if pea.config.ProxyOnError {
@@ -841,6 +1023,15 @@ func (pea *PublicEthAPI) GetStorageAt(ctx context.Context, address common.Addres
 		return res, err
 	}
 
+	if pea.cacheEnabled() {
+		cacheKey := fmt.Sprintf("storage:%s:%s:%s", address.Hex(), key, blockNrOrHash.String())
+		if cached, found, err := pea.cache.Get(cacheKey); found && err == nil {
+			if val, ok := cached.(hexutil.Bytes); ok {
+				return val, nil
+			}
+		}
+	}
+
 	storageVal, err := pea.B.GetStorageByNumberOrHash(ctx, address, common.HexToHash(key), blockNrOrHash)
 	if storageVal != nil && err == nil {
 		var value common.Hash
@@ -853,6 +1044,12 @@ func (pea *PublicEthAPI) GetStorageAt(ctx context.Context, address common.Addres
 		}
 		value.SetBytes(content)
 
+		if pea.cacheEnabled() {
+			ttl := pea.cacheTTL("storage")
+			if bn, ok := pea.blockNumberOrHash(blockNrOrHash); ok && ttl > 0 {
+				_ = pea.cache.Set(fmt.Sprintf("storage:%s:%s:%s", address.Hex(), key, blockNrOrHash.String()), hexutil.Bytes(value[:]), ttl, bn)
+			}
+		}
 		return value[:], nil
 	}
 	if pea.config.ProxyOnError {
@@ -870,8 +1067,23 @@ func (pea *PublicEthAPI) GetStorageAt(ctx context.Context, address common.Addres
 
 // GetCode returns the code stored at the given address in the state for the given block number.
 func (pea *PublicEthAPI) GetCode(ctx context.Context, address common.Address, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
+	if pea.cacheEnabled() {
+		cacheKey := fmt.Sprintf("code:%s:%s", address.Hex(), blockNrOrHash.String())
+		if cached, found, err := pea.cache.Get(cacheKey); found && err == nil {
+			if val, ok := cached.(hexutil.Bytes); ok {
+				return val, nil
+			}
+		}
+	}
+
 	code, err := pea.B.GetCodeByNumberOrHash(ctx, address, blockNrOrHash)
 	if code != nil && err == nil {
+		if pea.cacheEnabled() {
+			ttl := pea.cacheTTL("code")
+			if bn, ok := pea.blockNumberOrHash(blockNrOrHash); ok && ttl > 0 {
+				_ = pea.cache.Set(fmt.Sprintf("code:%s:%s", address.Hex(), blockNrOrHash.String()), hexutil.Bytes(code), ttl, bn)
+			}
+		}
 		return code, nil
 	}
 	if pea.config.ProxyOnError {
@@ -1093,6 +1305,17 @@ func (pea *PublicEthAPI) Call(ctx context.Context, args CallArgs, blockNrOrHash 
 		return hex, err
 	}
 
+	// Only cache when there are no state overrides, since overrides change the
+	// result for an otherwise identical call.
+	if pea.cacheEnabled() && overrides == nil {
+		cacheKey := pea.callCacheKey(args, blockNrOrHash)
+		if cached, found, err := pea.cache.Get(cacheKey); found && err == nil {
+			if res, ok := cached.(hexutil.Bytes); ok {
+				return res, nil
+			}
+		}
+	}
+
 	result, err := DoCall(ctx, pea.B, args, blockNrOrHash, overrides, defaultEVMTimeout, pea.B.Config.RPCGasCap.Uint64())
 
 	// If the result contains a revert reason, try to unpack and return it.
@@ -1112,10 +1335,44 @@ func (pea *PublicEthAPI) Call(ctx context.Context, args CallArgs, blockNrOrHash 
 	}
 
 	if result != nil {
+		if err == nil && pea.cacheEnabled() && overrides == nil {
+			bn, ok := pea.blockNumberOrHash(blockNrOrHash)
+			if ok {
+				_ = pea.cache.Set(pea.callCacheKey(args, blockNrOrHash), hexutil.Bytes(result.Return()), pea.cacheTTL("code"), bn)
+			}
+		}
 		return result.Return(), err
 	} else {
 		return nil, err
 	}
+}
+
+// callCacheKey builds a stable cache key for an eth_call request.
+func (pea *PublicEthAPI) callCacheKey(args CallArgs, blockNrOrHash rpc.BlockNumberOrHash) string {
+	return fmt.Sprintf("call:%s:%s", blockNrOrHash.String(), callArgsKey(args))
+}
+
+// callArgsKey returns a compact, deterministic representation of the call
+// arguments used in the cache key.
+func callArgsKey(args CallArgs) string {
+	var to string
+	if args.To != nil {
+		to = args.To.Hex()
+	}
+	var data string
+	if args.Data != nil {
+		data = args.Data.String()
+	} else if args.Input != nil {
+		data = args.Input.String()
+	}
+	return fmt.Sprintf("%s:%s:%s", to, data, callArgsFrom(args))
+}
+
+func callArgsFrom(args CallArgs) string {
+	if args.From == nil {
+		return ""
+	}
+	return args.From.Hex()
 }
 
 func DoCall(ctx context.Context, b *Backend, args CallArgs, blockNrOrHash rpc.BlockNumberOrHash, overrides *StateOverride, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {

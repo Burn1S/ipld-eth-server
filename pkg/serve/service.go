@@ -29,6 +29,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/jmoiron/sqlx"
 
+	"github.com/cerc-io/ipld-eth-server/v5/pkg/cache"
 	"github.com/cerc-io/ipld-eth-server/v5/pkg/debug"
 	"github.com/cerc-io/ipld-eth-server/v5/pkg/eth"
 	"github.com/cerc-io/ipld-eth-server/v5/pkg/net"
@@ -78,6 +79,8 @@ type Service struct {
 	proxyOnError bool
 	// eth node network id
 	nodeNetworkId string
+	// cache configuration (may be nil when caching is disabled)
+	cacheCfg *CacheConfig
 }
 
 // NewServer creates a new Server using an underlying Service struct
@@ -93,6 +96,7 @@ func NewServer(settings *Config) (Server, error) {
 	sap.getLogsBlockLimit = settings.GetLogsBlockLimit
 	sap.proxyOnError = settings.ProxyOnError
 	sap.nodeNetworkId = settings.NodeNetworkID
+	sap.cacheCfg = settings.Cache
 	var err error
 	sap.backend, err = eth.NewEthBackend(sap.db, &eth.Config{
 		ChainConfig:      settings.ChainConfig,
@@ -133,7 +137,21 @@ func (sap *Service) APIs() []rpc.API {
 		StateDiffTimeout:    sap.stateDiffTimeout,
 		GetLogsBlockLimit:   sap.getLogsBlockLimit,
 	}
-	ethAPI, err := eth.NewPublicEthAPI(sap.backend, sap.client, conf)
+
+	// Build the RPC-level cache if enabled. When disabled (or unconfigured) we
+	// pass nil so the API methods behave exactly as before.
+	var ethCache *cache.Cache
+	var ethCacheCfg *eth.CacheConfig
+	if sap.cacheCfg != nil && sap.cacheCfg.Enabled {
+		ethCache = cache.New(cache.WithMaxSize(sap.cacheCfg.SizeMB * 1024 * 1024 / 256))
+		ethCacheCfg = &eth.CacheConfig{
+			Enabled:   sap.cacheCfg.Enabled,
+			SizeMB:    sap.cacheCfg.SizeMB,
+			TTLBlocks: sap.cacheCfg.TTLBlocks,
+		}
+	}
+
+	ethAPI, err := eth.NewPublicEthAPI(sap.backend, sap.client, conf, ethCache, ethCacheCfg)
 	if err != nil {
 		log.Fatalf("unable to create public eth api: %v", err)
 	}
